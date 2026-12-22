@@ -1,0 +1,172 @@
+{
+  "schema_version": 1,
+  "mode": "TEST",
+  "description": "DATN V2 fixed waypoint contract. Every TEST cycle starts at HOME and ends at HOME.",
+  "points": {
+    "HOME": {
+      "configured": true,
+      "type": "JOINT",
+      "values": [
+        3.903239099186609e-09,
+        -1.530727536469291e-07,
+        -4.209892078410487e-06,
+        -9.24714566523545e-06,
+        0.00010368111175920662,
+        9.26153827317009e-06
+      ],
+      "source": "legacy.poses.home"
+    },
+    "WAIT_PICK": {
+      "configured": true,
+      "type": "TCP",
+      "values": [
+        -367.2553933335605,
+        5.772952343580971,
+        283.6728740531537,
+        179.9201357602388,
+        -0.5981941732526257,
+        -179.8340728901635
+      ],
+      "source": "legacy.poses.vision"
+    },
+    "WAIT_DROP_A": {
+      "configured": true,
+      "type": "TCP",
+      "values": [
+        -600.0139331871189,
+        -264.9907138877278,
+        283.5969534188177,
+        179.92002425902106,
+        -0.5909921625865734,
+        -179.8350220012194
+      ],
+      "source": "legacy.poses.wait_drop_round"
+    },
+    "ABOVE_DROP_A": {
+      "configured": true,
+      "type": "TCP",
+      "values": [
+        -600.0056213937316,
+        -264.98701858438875,
+        139.94953924238655,
+        179.9168915259585,
+        -0.5840712104152846,
+        -179.83496203429172
+      ],
+      "source": "INITIAL_SEED:DROP_A+50.000mm_Z",
+      "teach_required_later": true
+    },
+    "DROP_A": {
+      "configured": true,
+      "type": "TCP",
+      "values": [
+        -600.0056213937316,
+        -264.98701858438875,
+        89.94953924238655,
+        179.9168915259585,
+        -0.5840712104152846,
+        -179.83496203429172
+      ],
+      "source": "legacy.poses.drop_1"
+    },
+    "WAIT_DROP_B": {
+      "configured": true,
+      "type": "TCP",
+      "values": [
+        499.9945290607579,
+        -30.482382781668207,
+        279.9159384702361,
+        179.88630128888366,
+        -0.48888146689217027,
+        -26.396975894428248
+      ],
+      "source": "legacy.poses.wait_drop_square"
+    },
+    "ABOVE_DROP_B": {
+      "configured": true,
+      "type": "TCP",
+      "values": [
+        499.98814203258047,
+        -30.48203552047665,
+        140.54225074300507,
+        179.89001597795524,
+        -0.4969839858710693,
+        -26.396995708202468
+      ],
+      "source": "INITIAL_SEED:DROP_B+50.000mm_Z",
+      "teach_required_later": true
+    },
+    "DROP_B": {
+      "configured": true,
+      "type": "TCP",
+      "values": [
+        499.98814203258047,
+        -30.48203552047665,
+        90.54225074300508,
+        179.89001597795524,
+        -0.4969839858710693,
+        -26.396995708202468
+      ],
+      "source": "legacy.poses.drop_2"
+    }
+  },
+  "dynamic_points": {
+    "PRE_PICK": {
+      "type": "TCP_DYNAMIC",
+      "source": "current workpiece"
+    },
+    "GRASP": {
+      "type": "TCP_DYNAMIC",
+      "source": "current workpiece"
+    },
+    "LIFT": {
+      "type": "TCP_DYNAMIC",
+      "source": "current workpiece"
+    }
+  },
+  "class_mapping": {
+    "phoi_tron": "A",
+    "phoi_vuong": "B"
+  },
+  "routes": {
+    "TEST_PHOI_TRON": [
+      "HOME",
+      "WAIT_PICK",
+      "PRE_PICK",
+      "GRASP",
+      "LIFT",
+      "WAIT_DROP_A",
+      "ABOVE_DROP_A",
+      "DROP_A",
+      "ABOVE_DROP_A",
+      "WAIT_DROP_A",
+      "HOME"
+    ],
+    "TEST_PHOI_VUONG": [
+      "HOME",
+      "WAIT_PICK",
+      "PRE_PICK",
+      "GRASP",
+      "LIFT",
+      "WAIT_DROP_B",
+      "ABOVE_DROP_B",
+      "DROP_B",
+      "ABOVE_DROP_B",
+      "WAIT_DROP_B",
+      "HOME"
+    ]
+  },
+  "motion_policy": {
+    "UNKNOWN_TO_HOME": "MOVEJ",
+    "HOME_TO_WAIT_PICK": "FREE_TCP",
+    "WAIT_PICK_TO_PRE_PICK": "FREE_TCP",
+    "PRE_PICK_TO_GRASP": "CARTESIAN_Z",
+    "GRASP_TO_LIFT": "CARTESIAN_Z",
+    "LIFT_TO_WAIT_DROP": "FREE_TCP",
+    "WAIT_DROP_TO_ABOVE_DROP": "FREE_TCP",
+    "ABOVE_DROP_TO_DROP": "CARTESIAN_Z",
+    "DROP_TO_ABOVE_DROP": "CARTESIAN_Z",
+    "ABOVE_DROP_TO_WAIT_DROP": "FREE_TCP",
+    "WAIT_DROP_TO_HOME": "MOVEJ"
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "description": "Deterministic joint anchors for DATN V2 routes. Raw joint angles; do not modulo/wrap.",
+  "anchors": {
+    "WAIT_PICK": {
+      "type": "JOINT",
+      "joint_names": [
+        "joint_1",
+        "joint_2",
+        "joint_3",
+        "joint_4",
+        "joint_5",
+        "joint_6"
+      ],
+      "values_deg": [
+        -2.813098029175504,
+        1.340442273458831,
+        -90.31798218209344,
+        4.16684318482253,
+        -88.4966646824166,
+        1.7505303185759398
+      ],
+      "reference_tcp_mm_deg": [
+        -367.2553933335605,
+        5.772952343580971,
+        283.6728740531537,
+        179.9201357602388,
+        -0.5981941732526257,
+        -179.8340728901635
+      ],
+      "source_topic": "/sim01/gz/moveit_joint_states",
+      "status": "CAPTURED_AT_VALIDATED_WAIT_PICK"
+    }
+  }
+}
