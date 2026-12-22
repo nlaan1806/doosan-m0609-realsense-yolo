@@ -1,0 +1,21 @@
+datn_grasp_worker:
+  ros__parameters:
+    worker_period_s: 1.0
+    top_k: 100
+    health_timeout_s: 2.0
+    infer_timeout_s: 15.0
+    depth_min_m: 0.20
+    depth_max_m: 1.50
+    mask_erode_px: 2
+    min_object_points: 300
+    max_object_points: 10000
+    max_scene_points: 35000
+    sync_slop_s: 0.04
+    max_detection_age_s: 0.35
+    max_target_center_shift_px: 40.0
+    depth_cache_size: 12
+
+datn_complete_vision:
+  ros__parameters:
+    max_grasp_age_s: 2.5
+    max_target_center_shift_px: 40.0

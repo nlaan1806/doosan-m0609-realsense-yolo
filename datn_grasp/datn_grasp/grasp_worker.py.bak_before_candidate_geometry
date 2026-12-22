@@ -1,0 +1,864 @@
+#!/usr/bin/env python3
+"""DATN V2 Phase 4 async PointCloud -> remote GraspNet worker.
+
+This node does NOT run YOLO, Robust Z, XYZ, calibration, or robot control.
+It subscribes to frozen Vision V2 outputs + aligned depth and publishes the
+latest raw GraspNet pose in camera_color_optical_frame.
+"""
+from __future__ import annotations
+
+from collections import deque
+import json
+import math
+import os
+import threading
+import time
+import traceback
+from typing import Any
+
+import numpy as np
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import (
+    QoSProfile,
+    HistoryPolicy,
+    ReliabilityPolicy,
+    DurabilityPolicy,
+)
+from sensor_msgs.msg import CameraInfo, Image
+from std_msgs.msg import String
+
+from .graspnet_client import GraspNetClient
+from .pointcloud_builder import ColorIntrinsics, PointCloudBuilder, depth_image_to_meters
+from .matching import same_target
+
+
+def _stamp_s(stamp) -> float:
+    return float(stamp.sec) + float(stamp.nanosec) * 1e-9
+
+
+
+
+class GraspWorkerV2(Node):
+    def __init__(self) -> None:
+        super().__init__("datn_grasp_worker")
+        default_server = os.environ.get("GRASPNET_SERVER", "http://172.25.244.28:5005")
+        self.declare_parameter("server_url", default_server)
+        self.declare_parameter("detections_topic", "/vision_v2/phoi/detections")
+        self.declare_parameter("depth_topic", "/camera/camera/aligned_depth_to_color/image_raw")
+        self.declare_parameter("camera_info_topic", "/camera/camera/color/camera_info")
+        self.declare_parameter("result_topic", "/vision_v2/phoi/grasp_result")
+        self.declare_parameter("worker_period_s", 1.0)
+        self.declare_parameter("top_k", 100)
+        self.declare_parameter("health_timeout_s", 2.0)
+        self.declare_parameter("infer_timeout_s", 15.0)
+        self.declare_parameter("depth_min_m", 0.20)
+        self.declare_parameter("depth_max_m", 1.50)
+        self.declare_parameter("mask_erode_px", 2)
+        self.declare_parameter("min_object_points", 300)
+        self.declare_parameter("max_object_points", 10000)
+        self.declare_parameter("max_scene_points", 80000)
+        self.declare_parameter("sync_slop_s", 0.04)
+        self.declare_parameter("max_detection_age_s", 0.35)
+        self.declare_parameter("max_target_center_shift_px", 40.0)
+        self.declare_parameter("depth_cache_size", 12)
+
+        self.server_url = str(self.get_parameter("server_url").value).rstrip("/")
+        self.worker_period_s = max(0.5, float(self.get_parameter("worker_period_s").value))
+        self.top_k = max(1, min(100, int(self.get_parameter("top_k").value)))
+        self.sync_slop_s = max(0.005, float(self.get_parameter("sync_slop_s").value))
+        self.max_detection_age_s = max(0.10, float(self.get_parameter("max_detection_age_s").value))
+        self.max_target_center_shift_px = max(1.0, float(self.get_parameter("max_target_center_shift_px").value))
+
+        self.builder = PointCloudBuilder(
+            depth_min_m=float(self.get_parameter("depth_min_m").value),
+            depth_max_m=float(self.get_parameter("depth_max_m").value),
+            mask_erode_px=int(self.get_parameter("mask_erode_px").value),
+            min_object_points=int(self.get_parameter("min_object_points").value),
+            max_object_points=int(self.get_parameter("max_object_points").value),
+            max_scene_points=int(self.get_parameter("max_scene_points").value),
+        )
+        self.client = GraspNetClient(
+            self.server_url,
+            health_timeout_s=float(self.get_parameter("health_timeout_s").value),
+            infer_timeout_s=float(self.get_parameter("infer_timeout_s").value),
+        )
+
+        self.lock = threading.Lock()
+        self.running = True
+        self.latest_detection: dict[str, Any] | None = None
+        self.latest_detection_received_mono = 0.0
+
+        # Keep a short history so Grasp can choose the newest detection that
+        # has a genuinely synchronized aligned-depth frame.  Do NOT widen the
+        # RGB/depth tolerance to hundreds of milliseconds.
+        self.detection_cache = deque(maxlen=3)
+
+        # Diagnostic-only temporal grasp selector.
+        # Production grasp output remains candidates[0] until A/B proves this.
+        self.diag_prev_grasp = None
+        self.diag_prev_det = None
+
+        self.intr: ColorIntrinsics | None = None
+        self.depth_cache = deque(maxlen=max(3, int(self.get_parameter("depth_cache_size").value)))
+        self.request_seq = 0
+        self.last_error = ""
+        self.last_state = "WAITING"
+        self.last_latency_ms: float | None = None
+        self.last_success_mono: float | None = None
+        self.drop_count = 0
+        self.success_count = 0
+
+        detections_topic = str(self.get_parameter("detections_topic").value)
+        depth_topic = str(self.get_parameter("depth_topic").value)
+        camera_info_topic = str(self.get_parameter("camera_info_topic").value)
+        result_topic = str(self.get_parameter("result_topic").value)
+        self.pub = self.create_publisher(String, result_topic, 10)
+
+        # Phase4 must be "latest sample wins".  With reliable/deeper queues,
+        # this low-rate worker can receive old detection/depth messages after
+        # CPU spikes, making their source timestamps look unsynchronised.
+        latest_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        info_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        self.create_subscription(String, detections_topic, self.detection_callback, latest_qos)
+        self.create_subscription(Image, depth_topic, self.depth_callback, latest_qos)
+        self.create_subscription(CameraInfo, camera_info_topic, self.info_callback, info_qos)
+
+        self.worker = threading.Thread(target=self.worker_loop, daemon=True, name="graspnet_worker")
+        self.worker.start()
+        self.status_timer = self.create_timer(1.0, self.publish_status_heartbeat)
+        self.get_logger().info(
+            "Phase4 grasp worker ready: "
+            f"server={self.server_url} period={self.worker_period_s:.2f}s top_k={self.top_k}"
+        )
+
+    def destroy_node(self) -> None:
+        self.running = False
+        super().destroy_node()
+
+    def publish(self, payload: dict[str, Any]) -> None:
+        msg = String()
+        msg.data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        self.pub.publish(msg)
+
+    def detection_callback(self, msg: String) -> None:
+        try:
+            data = json.loads(msg.data)
+            if not isinstance(data, dict):
+                return
+        except Exception:
+            return
+        now = time.monotonic()
+        with self.lock:
+            self.latest_detection = data
+            self.latest_detection_received_mono = now
+            self.detection_cache.append((dict(data), now))
+
+    def depth_callback(self, msg: Image) -> None:
+        # Cache the ROS message only. Heavy NumPy decoding happens at 0.5-2 Hz
+        # inside the worker, never in the sensor callback.
+        with self.lock:
+            self.depth_cache.append((_stamp_s(msg.header.stamp), time.monotonic(), msg))
+
+    def info_callback(self, msg: CameraInfo) -> None:
+        frame_id = str(msg.header.frame_id or "camera_color_optical_frame")
+        intr = ColorIntrinsics(
+            width=int(msg.width),
+            height=int(msg.height),
+            fx=float(msg.k[0]),
+            fy=float(msg.k[4]),
+            cx=float(msg.k[2]),
+            cy=float(msg.k[5]),
+            frame_id=frame_id,
+        )
+        with self.lock:
+            self.intr = intr
+
+    def _snapshot(self):
+        with self.lock:
+            det_items = [
+                (dict(det), float(det_rx))
+                for det, det_rx in self.detection_cache
+            ]
+            intr = self.intr
+            depth_items = list(self.depth_cache)
+        return det_items, intr, depth_items
+
+    def _select_depth(self, depth_items, rgb_stamp_s: float):
+        if not depth_items:
+            return None, None
+        best = min(depth_items, key=lambda item: abs(float(item[0]) - float(rgb_stamp_s)))
+        delta = abs(float(best[0]) - float(rgb_stamp_s))
+        if delta > self.sync_slop_s:
+            return None, delta
+        return best[2], delta
+
+    def _same_target(self, reference: dict, candidate: dict) -> bool:
+        """Reject cached detections belonging to another/shifted target."""
+        if reference.get("class_id") != candidate.get("class_id"):
+            return False
+
+        ref_name = reference.get("class_name")
+        cand_name = candidate.get("class_name")
+        if (
+            ref_name is not None
+            and cand_name is not None
+            and str(ref_name) != str(cand_name)
+        ):
+            return False
+
+        a = reference.get("locked_center")
+        b = candidate.get("locked_center")
+
+        if (
+            not isinstance(a, (list, tuple))
+            or not isinstance(b, (list, tuple))
+            or len(a) != 2
+            or len(b) != 2
+        ):
+            return False
+
+        try:
+            shift = math.hypot(
+                float(a[0]) - float(b[0]),
+                float(a[1]) - float(b[1]),
+            )
+        except Exception:
+            return False
+
+        return shift <= self.max_target_center_shift_px
+
+    @staticmethod
+    def _diag_position_delta_mm(a: dict, b: dict) -> float:
+        pa = a["translation_camera_m"]
+        pb = b["translation_camera_m"]
+        return 1000.0 * math.sqrt(
+            sum(
+                (float(pa[i]) - float(pb[i])) ** 2
+                for i in range(3)
+            )
+        )
+
+    @staticmethod
+    def _diag_approach_delta_deg(a: dict, b: dict) -> float:
+        Ra = a["rotation_camera"]
+        Rb = b["rotation_camera"]
+
+        # GraspNet project convention: rotation column 0 is approach axis.
+        va = [float(Ra[i][0]) for i in range(3)]
+        vb = [float(Rb[i][0]) for i in range(3)]
+
+        na = math.sqrt(sum(x*x for x in va))
+        nb = math.sqrt(sum(x*x for x in vb))
+
+        if na <= 1e-12 or nb <= 1e-12:
+            return 180.0
+
+        dot = sum(
+            va[i] * vb[i]
+            for i in range(3)
+        ) / (na * nb)
+
+        dot = max(-1.0, min(1.0, dot))
+        return math.degrees(math.acos(dot))
+
+    @staticmethod
+    def _diag_width_delta_mm(a: dict, b: dict) -> float:
+        return 1000.0 * abs(
+            float(a["width_m"]) - float(b["width_m"])
+        )
+
+    def _diag_select_candidate(self, candidates, det, object_centroid):
+        valid = []
+
+        cx = float(object_centroid[0])
+        cy = float(object_centroid[1])
+        cz = float(object_centroid[2])
+
+        for index, candidate in enumerate(candidates):
+            try:
+                self.client.validate_candidate(candidate)
+
+                score = float(candidate["score"])
+                p = candidate["translation_camera_m"]
+                R = candidate["rotation_camera"]
+
+                gx = float(p[0])
+                gy = float(p[1])
+                gz = float(p[2])
+
+                # Project convention: rotation column 0 = approach axis.
+                ax = float(R[0][0])
+                ay = float(R[1][0])
+                az = float(R[2][0])
+
+                norm = math.sqrt(ax*ax + ay*ay + az*az)
+                if norm <= 1e-12:
+                    continue
+
+                abs_z = abs(az / norm)
+
+                dx = 1000.0 * (gx - cx)
+                dy = 1000.0 * (gy - cy)
+                dz = 1000.0 * (gz - cz)
+
+                xy_mm = math.hypot(dx, dy)
+                xyz_mm = math.sqrt(dx*dx + dy*dy + dz*dz)
+
+                valid.append({
+                    "index": index,
+                    "candidate": candidate,
+                    "score": score,
+                    "abs_z": abs_z,
+                    "xy_mm": xy_mm,
+                    "xyz_mm": xyz_mm,
+                })
+
+            except Exception:
+                continue
+
+        if not valid:
+            return None
+
+        best_score = max(x["score"] for x in valid)
+
+        # Keep only reasonably competitive candidates.
+        pool = [
+            x for x in valid
+            if x["score"] >= best_score - 0.10
+        ]
+
+        # Prefer top/down-like approach when available.
+        preferred = [
+            x for x in pool
+            if x["abs_z"] >= 0.80
+        ]
+
+        if preferred:
+            pool = preferred
+        else:
+            acceptable = [
+                x for x in pool
+                if x["abs_z"] >= 0.65
+            ]
+            if acceptable:
+                pool = acceptable
+
+        # Primary objective:
+        #   grasp near object XY centre.
+        # Secondary:
+        #   high abs_z and reasonable score.
+        for x in pool:
+            x["cost"] = (
+                x["xy_mm"]
+                + 0.20 * x["xyz_mm"]
+                + 12.0 * (1.0 - x["abs_z"])
+                + 15.0 * (best_score - x["score"])
+            )
+
+        chosen = min(pool, key=lambda x: x["cost"])
+        selected = chosen["candidate"]
+
+        info = {
+            "index": int(chosen["index"]),
+            "score_floor": float(best_score - 0.10),
+            "reset": False,
+            "position_delta_mm": None,
+            "approach_delta_deg": None,
+            "width_delta_mm": None,
+            "cost": float(chosen["cost"]),
+            "center_xy_mm": float(chosen["xy_mm"]),
+            "center_xyz_mm": float(chosen["xyz_mm"]),
+            "approach_abs_z": float(chosen["abs_z"]),
+        }
+
+        self.diag_prev_grasp = dict(selected)
+        self.diag_prev_det = dict(det)
+
+        return selected, info
+
+    def _current_detection(self):
+        with self.lock:
+            return None if self.latest_detection is None else dict(self.latest_detection)
+
+    def _publish_failure(self, state: str, reason: str, det=None, extra=None) -> None:
+        self.last_state = state
+        self.last_error = reason
+        payload = {
+            "source": "DATN_GRASP_V2",
+            "ok": False,
+            "state": state,
+            "reason": reason,
+            "camera_frame": "camera_color_optical_frame",
+            "server_url": self.server_url,
+        }
+        if isinstance(det, dict):
+            payload.update({
+                "source_rgb_seq": det.get("rgb_seq"),
+                "source_rgb_stamp_s": det.get("rgb_stamp_s"),
+                "class_id": det.get("class_id"),
+                "class_name": det.get("class_name"),
+                "locked_center": det.get("locked_center"),
+            })
+        if extra:
+            payload.update(extra)
+        self.publish(payload)
+
+    def process_once(self) -> None:
+        det_items, intr, depth_items = self._snapshot()
+        now = time.monotonic()
+
+        if not det_items or intr is None:
+            self.last_state = "WAITING_INPUT"
+            return
+
+        latest_det, latest_det_rx = det_items[-1]
+
+        # Safety rule: fallback is allowed only while the CURRENT target is
+        # still freshly tracked.  Never resurrect an old target after loss.
+        if now - latest_det_rx > self.max_detection_age_s:
+            self.last_state = "STALE_DETECTION"
+            return
+
+        if (
+            latest_det.get("state") != "TRACKED"
+            or not latest_det.get("target_present")
+        ):
+            self.last_state = "NO_TRACKED_TARGET"
+            return
+
+        latest_polygon = latest_det.get("mask_polygon")
+        if (
+            not isinstance(latest_polygon, list)
+            or len(latest_polygon) < 3
+        ):
+            self._publish_failure(
+                "NO_MASK",
+                "tracked detection has no segmentation polygon",
+                latest_det,
+            )
+            return
+
+        if latest_det.get("rgb_stamp_s") is None:
+            self._publish_failure(
+                "NO_RGB_STAMP",
+                "detection has no rgb_stamp_s",
+                latest_det,
+            )
+            return
+
+        det = None
+        det_rx = None
+        depth_msg = None
+        sync_delta = None
+        nearest_failed_delta = None
+
+        # Newest -> oldest.  Maximum history is deliberately only 3
+        # detections and every candidate must still satisfy max_detection_age.
+        for index in range(len(det_items) - 1, -1, -1):
+            candidate, candidate_rx = det_items[index]
+
+            if now - candidate_rx > self.max_detection_age_s:
+                continue
+
+            if (
+                candidate.get("state") != "TRACKED"
+                or not candidate.get("target_present")
+            ):
+                continue
+
+            if (
+                index != len(det_items) - 1
+                and not self._same_target(latest_det, candidate)
+            ):
+                continue
+
+            polygon_candidate = candidate.get("mask_polygon")
+            if (
+                not isinstance(polygon_candidate, list)
+                or len(polygon_candidate) < 3
+            ):
+                continue
+
+            candidate_stamp = candidate.get("rgb_stamp_s")
+            if candidate_stamp is None:
+                continue
+
+            candidate_depth, candidate_delta = self._select_depth(
+                depth_items,
+                float(candidate_stamp),
+            )
+
+            if candidate_delta is not None:
+                if (
+                    nearest_failed_delta is None
+                    or candidate_delta < nearest_failed_delta
+                ):
+                    nearest_failed_delta = candidate_delta
+
+            if candidate_depth is None:
+                continue
+
+            det = candidate
+            det_rx = candidate_rx
+            depth_msg = candidate_depth
+            sync_delta = candidate_delta
+            break
+
+        if det is None or depth_msg is None:
+            self._publish_failure(
+                "NO_SYNCED_DEPTH",
+                (
+                    f"no aligned depth within "
+                    f"{self.sync_slop_s:.3f}s for last "
+                    f"{len(det_items)} detections"
+                ),
+                latest_det,
+                {
+                    "rgb_depth_delta_ms": (
+                        None
+                        if nearest_failed_delta is None
+                        else float(nearest_failed_delta * 1000.0)
+                    ),
+                    "detection_cache_checked": int(len(det_items)),
+                },
+            )
+            return
+
+        polygon = det["mask_polygon"]
+        rgb_stamp_s = float(det["rgb_stamp_s"])
+
+        started = time.monotonic()
+        try:
+            depth_m = depth_image_to_meters(depth_msg)
+            sample = self.builder.build(depth_m=depth_m, mask_polygon=polygon, intr=intr)
+
+            bbox = det.get("bbox_xyxy")
+            if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                bbox = [0.0, 0.0, float(intr.width - 1), float(intr.height - 1)]
+            conf = det.get("confidence")
+            confidence = float(conf) if conf is not None and math.isfinite(float(conf)) else 0.0
+            class_id = int(det.get("class_id", -1))
+            class_name = str(det.get("class_name", "unknown"))
+
+            npz = self.client.sample_to_npz_bytes(
+                object_points=sample.object_points,
+                scene_points=sample.scene_points,
+                class_id=class_id,
+                class_name=class_name,
+                confidence=confidence,
+                bbox_xyxy=bbox,
+                object_median_z=sample.object_median_z,
+                camera_frame=intr.frame_id or "camera_color_optical_frame",
+                width=intr.width,
+                height=intr.height,
+                fx=intr.fx,
+                fy=intr.fy,
+                cx=intr.cx,
+                cy=intr.cy,
+            )
+
+            # Keep the existing server health contract, but all network work is
+            # isolated in this worker thread and cannot block YOLO/XYZ.
+            self.client.health()
+            request_started = time.monotonic()
+            response = self.client.infer(sample_bytes=npz, top_k=self.top_k)
+            self.last_latency_ms = (time.monotonic() - request_started) * 1000.0
+
+            current = self._current_detection()
+            if current is None or not same_target(det, current, self.max_target_center_shift_px):
+                self.drop_count += 1
+                self._publish_failure(
+                    "STALE_RESPONSE",
+                    "target changed while GraspNet request was in flight",
+                    det,
+                    {"graspnet_request_latency_ms": self.last_latency_ms},
+                )
+                return
+
+            if not response.get("ok"):
+                raise RuntimeError("GraspNet returned ok=false: " + json.dumps(response, ensure_ascii=False)[:1200])
+            candidates = self.client.response_candidates(response)
+            if not candidates:
+                raise RuntimeError("GraspNet returned no grasp candidates")
+            best = candidates[0]
+            self.client.validate_candidate(best)
+
+            # Diagnostic A/B only.  Does NOT replace production best.
+            object_centroid = sample.object_points.mean(axis=0)
+
+            diag_selected = self._diag_select_candidate(
+                candidates,
+                det,
+                object_centroid,
+            )
+
+            # Diagnostic candidate-set geometry.
+            diag_candidate_rows = []
+
+            for idx, candidate in enumerate(candidates):
+                try:
+                    self.client.validate_candidate(candidate)
+
+                    p3 = candidate["translation_camera_m"]
+                    R3 = candidate["rotation_camera"]
+
+                    dx = 1000.0 * (
+                        float(p3[0]) - float(object_centroid[0])
+                    )
+                    dy = 1000.0 * (
+                        float(p3[1]) - float(object_centroid[1])
+                    )
+                    dz = 1000.0 * (
+                        float(p3[2]) - float(object_centroid[2])
+                    )
+
+                    xy_mm = math.hypot(dx, dy)
+                    xyz_mm = math.sqrt(
+                        dx*dx + dy*dy + dz*dz
+                    )
+
+                    ax = float(R3[0][0])
+                    ay = float(R3[1][0])
+                    az = float(R3[2][0])
+
+                    an = math.sqrt(
+                        ax*ax + ay*ay + az*az
+                    )
+
+                    abs_z = (
+                        0.0
+                        if an <= 1e-12
+                        else abs(az/an)
+                    )
+
+                    diag_candidate_rows.append({
+                        "index": int(idx),
+                        "xy_mm": float(xy_mm),
+                        "xyz_mm": float(xyz_mm),
+                        "abs_z": float(abs_z),
+                        "score": float(candidate["score"]),
+                    })
+
+                except Exception:
+                    continue
+
+            diag_best_xy = (
+                min(
+                    diag_candidate_rows,
+                    key=lambda x: x["xy_mm"]
+                )
+                if diag_candidate_rows
+                else None
+            )
+
+            diag_best_xy_preferred_rows = [
+                x for x in diag_candidate_rows
+                if x["abs_z"] >= 0.80
+            ]
+
+            diag_best_xy_preferred = (
+                min(
+                    diag_best_xy_preferred_rows,
+                    key=lambda x: x["xy_mm"]
+                )
+                if diag_best_xy_preferred_rows
+                else None
+            )
+
+            self.request_seq += 1
+            self.success_count += 1
+            self.last_success_mono = time.monotonic()
+            self.last_state = "VALID"
+            self.last_error = ""
+            result = {
+                "source": "DATN_GRASP_V2",
+                "ok": True,
+                "state": "VALID",
+                "grasp_seq": int(self.request_seq),
+                "source_rgb_seq": det.get("rgb_seq"),
+                "source_rgb_stamp_s": det.get("rgb_stamp_s"),
+                "source_depth_stamp_s": _stamp_s(depth_msg.header.stamp),
+                "rgb_depth_delta_ms": float(sync_delta * 1000.0),
+                "class_id": class_id,
+                "class_name": class_name,
+                "confidence": confidence,
+                "locked_center": det.get("locked_center"),
+                "camera_frame": intr.frame_id or "camera_color_optical_frame",
+                "object_point_count": int(len(sample.object_points)),
+                "scene_point_count": int(len(sample.scene_points)),
+                "object_median_z": float(sample.object_median_z),
+                "candidate_count": int(len(candidates)),
+                "requested_top_k": int(self.top_k),
+                "returned_top_k": response.get("returned_top_k", len(candidates)),
+                "grasp_position_camera_m": [float(x) for x in best["translation_camera_m"]],
+                "grasp_rotation_camera": [[float(x) for x in row] for row in best["rotation_camera"]],
+                "grasp_width_m": float(best["width_m"]),
+                "grasp_score": float(best["score"]),
+
+                # Diagnostic-only temporal selector fields.
+                "diag_selector_candidate_index": (
+                    None if diag_selected is None
+                    else int(diag_selected[1]["index"])
+                ),
+                "diag_selector_score_floor": (
+                    None if diag_selected is None
+                    else float(diag_selected[1]["score_floor"])
+                ),
+                "diag_selector_reset": (
+                    None if diag_selected is None
+                    else bool(diag_selected[1]["reset"])
+                ),
+                "diag_selector_position_camera_m": (
+                    None if diag_selected is None
+                    else [
+                        float(x)
+                        for x in diag_selected[0]["translation_camera_m"]
+                    ]
+                ),
+                "diag_selector_rotation_camera": (
+                    None if diag_selected is None
+                    else [
+                        [float(x) for x in row]
+                        for row in diag_selected[0]["rotation_camera"]
+                    ]
+                ),
+                "diag_selector_width_m": (
+                    None if diag_selected is None
+                    else float(diag_selected[0]["width_m"])
+                ),
+                "diag_selector_score": (
+                    None if diag_selected is None
+                    else float(diag_selected[0]["score"])
+                ),
+                "diag_selector_prev_position_delta_mm": (
+                    None if diag_selected is None
+                    else diag_selected[1]["position_delta_mm"]
+                ),
+                "diag_selector_prev_approach_delta_deg": (
+                    None if diag_selected is None
+                    else diag_selected[1]["approach_delta_deg"]
+                ),
+                "diag_selector_prev_width_delta_mm": (
+                    None if diag_selected is None
+                    else diag_selected[1]["width_delta_mm"]
+                ),
+                "diag_selector_cost": (
+                    None if diag_selected is None
+                    else diag_selected[1]["cost"]
+                ),
+                "diag_selector_center_xy_mm": (
+                    None if diag_selected is None
+                    else diag_selected[1].get("center_xy_mm")
+                ),
+                "diag_selector_center_xyz_mm": (
+                    None if diag_selected is None
+                    else diag_selected[1].get("center_xyz_mm")
+                ),
+                "diag_selector_approach_abs_z": (
+                    None if diag_selected is None
+                    else diag_selected[1].get("approach_abs_z")
+                ),
+
+                "diag_object_centroid_camera_m": [
+                    float(x) for x in object_centroid
+                ],
+                "diag_candidate_valid_count": int(
+                    len(diag_candidate_rows)
+                ),
+                "diag_candidate_preferred_count": int(
+                    len(diag_best_xy_preferred_rows)
+                ),
+                "diag_best_possible_xy_mm": (
+                    None
+                    if diag_best_xy is None
+                    else float(diag_best_xy["xy_mm"])
+                ),
+                "diag_best_possible_xy_index": (
+                    None
+                    if diag_best_xy is None
+                    else int(diag_best_xy["index"])
+                ),
+                "diag_best_preferred_xy_mm": (
+                    None
+                    if diag_best_xy_preferred is None
+                    else float(
+                        diag_best_xy_preferred["xy_mm"]
+                    )
+                ),
+                "diag_best_preferred_xy_index": (
+                    None
+                    if diag_best_xy_preferred is None
+                    else int(
+                        diag_best_xy_preferred["index"]
+                    )
+                ),
+
+                "nearest_object_distance_m": (
+                    None if best.get("nearest_object_distance_m") is None
+                    else float(best["nearest_object_distance_m"])
+                ),
+                "graspnet_request_latency_ms": float(self.last_latency_ms),
+                "phase4_total_ms": float((time.monotonic() - started) * 1000.0),
+            }
+            self.publish(result)
+        except Exception as exc:
+            self._publish_failure(
+                "ERROR",
+                f"{type(exc).__name__}: {exc}",
+                det,
+                {
+                    "rgb_depth_delta_ms": None if sync_delta is None else float(sync_delta * 1000.0),
+                    "graspnet_request_latency_ms": self.last_latency_ms,
+                },
+            )
+            self.get_logger().warning(
+                f"Phase4 worker: {type(exc).__name__}: {exc}",
+                throttle_duration_sec=2.0,
+            )
+            self.get_logger().debug(traceback.format_exc())
+
+    def worker_loop(self) -> None:
+        next_run = time.monotonic()
+        while self.running and rclpy.ok():
+            now = time.monotonic()
+            if now < next_run:
+                time.sleep(min(0.05, next_run - now))
+                continue
+            self.process_once()
+            next_run = time.monotonic() + self.worker_period_s
+
+    def publish_status_heartbeat(self) -> None:
+        # Do not spam the result topic while waiting; only failures/valid grasps
+        # are published by the worker. Log health locally instead.
+        if self.last_error:
+            self.get_logger().debug(
+                f"grasp state={self.last_state} error={self.last_error}"
+            )
+
+
+def main(args=None) -> None:
+    rclpy.init(args=args)
+    node = GraspWorkerV2()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

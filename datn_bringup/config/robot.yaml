@@ -1,0 +1,4 @@
+/**:
+  ros__parameters:
+    enabled: false
+    robot_base_frame: "robot_base"

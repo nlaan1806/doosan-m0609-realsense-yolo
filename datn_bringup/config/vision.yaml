@@ -1,0 +1,10 @@
+/**:
+  ros__parameters:
+    confidence: 0.50
+    imgsz: 416
+    yolo_period_s: 0.10
+    robust_z_period_s: 0.005
+    depth_stale_timeout_s: 0.80
+    max_match_distance_px: 40.0
+    smoothing_alpha: 0.20
+    miss_tolerance_frames: 5

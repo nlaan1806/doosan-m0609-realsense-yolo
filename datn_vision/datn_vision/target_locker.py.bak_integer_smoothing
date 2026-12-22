@@ -1,0 +1,68 @@
+"""Phase 1 Target Locker migrated from validated Vision Runtime V2."""
+from __future__ import annotations
+import math
+from .models import DetectionV2
+
+class TargetLockerV2:
+    def __init__(
+        self,
+        *,
+        max_match_distance_px: float = 40.0,
+        smoothing_alpha: float = 0.20,
+        miss_tolerance_frames: int = 5,
+    ) -> None:
+        self.max_match_distance_px = float(max_match_distance_px)
+        self.smoothing_alpha = float(smoothing_alpha)
+        self.miss_tolerance_frames = int(miss_tolerance_frames)
+        self.locked_center: tuple[int, int] | None = None
+        self.locked_class_id: int | None = None
+        self.locked_class_name: str | None = None
+        self.target_generation = 0
+        self.miss_count = 0
+        self.state = "SEARCHING"
+
+    def update(self, detections: list[DetectionV2]) -> DetectionV2 | None:
+        if not detections:
+            if self.locked_center is not None and self.miss_count < self.miss_tolerance_frames:
+                self.miss_count += 1
+                self.state = "HOLD"
+                return None
+            self.locked_center = None
+            self.locked_class_id = None
+            self.locked_class_name = None
+            self.state = "SEARCHING"
+            return None
+
+        if self.locked_center is None:
+            chosen = max(detections, key=lambda item: item.confidence)
+            self.locked_center = tuple(chosen.center_pixel)
+            self.locked_class_id = int(chosen.class_id)
+            self.locked_class_name = str(chosen.class_name)
+            self.target_generation += 1
+            self.miss_count = 0
+            self.state = "TRACKED"
+            return chosen
+
+        lx, ly = self.locked_center
+
+        def score(det: DetectionV2) -> tuple[float, float]:
+            same_class_penalty = 0.0 if det.class_id == self.locked_class_id else 10000.0
+            dist = math.hypot(det.center_pixel[0] - lx, det.center_pixel[1] - ly)
+            return same_class_penalty + dist, -det.confidence
+
+        chosen = min(detections, key=score)
+        distance = math.hypot(chosen.center_pixel[0] - lx, chosen.center_pixel[1] - ly)
+        same_class = chosen.class_id == self.locked_class_id
+        if same_class and distance <= self.max_match_distance_px:
+            alpha = min(1.0, max(0.0, self.smoothing_alpha))
+            ux = int(round((1.0 - alpha) * lx + alpha * chosen.center_pixel[0]))
+            uy = int(round((1.0 - alpha) * ly + alpha * chosen.center_pixel[1]))
+            self.locked_center = (ux, uy)
+        else:
+            self.locked_center = tuple(chosen.center_pixel)
+            self.locked_class_id = int(chosen.class_id)
+            self.locked_class_name = str(chosen.class_name)
+            self.target_generation += 1
+        self.miss_count = 0
+        self.state = "TRACKED"
+        return chosen
