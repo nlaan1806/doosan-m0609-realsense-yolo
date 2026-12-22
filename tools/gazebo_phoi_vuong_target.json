@@ -1,0 +1,50 @@
+{
+  "ok": true,
+  "state": "VALID",
+  "grasp_position_robot_m": [
+    -0.6675,
+    0.19999999999999998,
+    0.008998000000000062
+  ],
+  "grasp_rotation_robot": [
+    [
+      0.0,
+      0.0,
+      1.0
+    ],
+    [
+      0.0,
+      1.0,
+      0.0
+    ],
+    [
+      -1.0,
+      0.0,
+      0.0
+    ]
+  ],
+  "gripper_width_m": 0.05,
+  "grasp_score": 1.0,
+  "class_id": 1,
+  "class_name": "phoi_vuong",
+  "source_rgb_seq": 0,
+  "source": "GAZEBO_GROUND_TRUTH",
+  "gazebo_entity_name": "sim_program_workpiece_1",
+  "gazebo_center_world_m": [
+    -0.2,
+    -0.6675,
+    0.816998
+  ],
+  "object_size_m": [
+    0.05,
+    0.05,
+    0.05
+  ],
+  "grip_depth_m": 0.01,
+  "robot_base_world_pose": {
+    "x_m": 0.0,
+    "y_m": 0.0,
+    "z_m": 0.823,
+    "yaw_deg": 90.0
+  }
+}
