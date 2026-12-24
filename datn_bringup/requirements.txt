@@ -1,0 +1,25 @@
+
+# ==========================================
+# DATN V2 - Computer Vision Dependencies
+# Doosan M0609 + Intel RealSense D435 + YOLO
+# ==========================================
+
+# Image Processing
+numpy
+opencv-python
+
+# Object Detection
+ultralytics
+
+# Intel RealSense Camera
+pyrealsense2
+
+# Image and Data Processing
+Pillow
+scipy
+
+# Data Visualization
+matplotlib
+
+# Testing
+pytest
